@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -82,20 +83,71 @@ class Task1Tool:
         return image.astype(np.float32)
 
     @staticmethod
-    def _fhr_from_mask(mask: np.ndarray) -> float:
+    def _decode_mask_values(
+        mask: np.ndarray,
+        include_details: bool,
+    ) -> tuple[float, int, dict[str, object]]:
         peaks, _ = find_peaks(
             np.asarray(mask).squeeze(), height=0.5, distance=TASK1_CONFIG["min_peak_distance"]
         )
+        interval_ms = 1000.0 * TASK1_CONFIG["segment_duration"] / TASK1_CONFIG["time_bins"]
         if len(peaks) < 2:
-            return float("nan")
+            details: dict[str, object] = {}
+            if include_details:
+                details = {
+                    "peak_positions_bins": peaks.astype(int).tolist(),
+                    "intervals_ms": [],
+                    "retained_intervals_ms": [],
+                    "mean_interval_ms": None,
+                    "median_interval_ms": None,
+                    "short_interval_count": 0,
+                    "long_interval_count": 0,
+                    "interval_filter_fallback": False,
+                }
+            return float("nan"), len(peaks), details
         intervals = np.diff(peaks).astype(np.float64)
         median = np.median(intervals)
         keep = (intervals >= 0.7 * median) & (intervals <= 1.3 * median)
-        mean_interval = np.mean(intervals[keep if keep.any() else np.ones_like(keep, bool)])
+        fallback = not bool(keep.any())
+        used_intervals = intervals if fallback else intervals[keep]
+        mean_interval = float(np.mean(used_intervals))
         bpm = 60.0 / (mean_interval * TASK1_CONFIG["segment_duration"] / TASK1_CONFIG["time_bins"])
-        return float(bpm) if FHR_MIN <= bpm <= FHR_MAX else float("nan")
+        details = {}
+        if include_details:
+            details = {
+                "peak_positions_bins": peaks.astype(int).tolist(),
+                "intervals_ms": (intervals * interval_ms).tolist(),
+                "retained_intervals_ms": (used_intervals * interval_ms).tolist(),
+                "mean_interval_ms": mean_interval * interval_ms,
+                "median_interval_ms": float(median * interval_ms),
+                "short_interval_count": int(np.count_nonzero(intervals < 0.7 * median)),
+                "long_interval_count": int(np.count_nonzero(intervals > 1.3 * median)),
+                "interval_filter_fallback": fallback,
+            }
+        return (float(bpm) if FHR_MIN <= bpm <= FHR_MAX else float("nan"), len(peaks), details)
 
-    def run(self, wav_path: Path, batch_size: int = 32) -> dict[str, object]:
+    @staticmethod
+    def _decode_mask_details(mask: np.ndarray) -> tuple[float, int, dict[str, object]]:
+        return Task1Tool._decode_mask_values(mask, include_details=True)
+
+    @staticmethod
+    def _decode_mask(mask: np.ndarray) -> tuple[float, int]:
+        bpm, peak_count, _ = Task1Tool._decode_mask_values(mask, include_details=False)
+        return bpm, peak_count
+
+    @staticmethod
+    def _fhr_from_mask(mask: np.ndarray) -> float:
+        return Task1Tool._decode_mask(mask)[0]
+
+    def run(
+        self,
+        wav_path: Path,
+        batch_size: int = 32,
+        include_diagnostics: bool = False,
+        preprocessing_workers: int = 1,
+    ) -> dict[str, object]:
+        if preprocessing_workers < 1:
+            raise ValueError("preprocessing_workers must be positive")
         sampling_rate, signal = wavfile.read(wav_path)
         if signal.ndim > 1:
             signal = signal[:, 0]
@@ -106,22 +158,69 @@ class Task1Tool:
         output_length = int(math.ceil(len(signal) / sampling_rate * TASK1_CONFIG["fhr_sr"]))
         total = np.zeros(output_length, dtype=np.float64)
         count = np.zeros(output_length, dtype=np.int32)
-        with torch.no_grad():
-            for offset in range(0, len(starts), batch_size):
-                selected = starts[offset : offset + batch_size]
-                features = [self._scalogram(signal[start : start + window], sampling_rate) for start in selected]
-                masks = torch.sigmoid(self.model(torch.from_numpy(np.asarray(features)).to(self.device))).cpu().numpy()
-                for start, mask in zip(selected, masks):
-                    bpm = self._fhr_from_mask(mask)
-                    if not np.isfinite(bpm):
-                        continue
-                    first = int(start / sampling_rate * TASK1_CONFIG["fhr_sr"])
-                    last = min(first + int(TASK1_CONFIG["segment_duration"] * TASK1_CONFIG["fhr_sr"]), output_length)
-                    total[first:last] += bpm
-                    count[first:last] += 1
+        window_diagnostics: list[dict[str, object]] = []
+        executor = (
+            ThreadPoolExecutor(max_workers=preprocessing_workers)
+            if preprocessing_workers > 1
+            else None
+        )
+        try:
+            with torch.no_grad():
+                for offset in range(0, len(starts), batch_size):
+                    selected = starts[offset : offset + batch_size]
+                    if executor is None:
+                        features = [
+                            self._scalogram(signal[start : start + window], sampling_rate)
+                            for start in selected
+                        ]
+                    else:
+                        features = list(
+                            executor.map(
+                                self._scalogram,
+                                (signal[start : start + window] for start in selected),
+                                (sampling_rate for _ in selected),
+                            )
+                        )
+                    masks = torch.sigmoid(
+                        self.model(torch.from_numpy(np.asarray(features)).to(self.device))
+                    ).cpu().numpy()
+                    for start, mask in zip(selected, masks):
+                        if include_diagnostics:
+                            bpm, peak_count, interval_details = self._decode_mask_details(mask)
+                            window_diagnostics.append(
+                                {
+                                    "start_sec": float(start / sampling_rate),
+                                    "bpm": float(bpm) if np.isfinite(bpm) else None,
+                                    "peak_count": peak_count,
+                                    **interval_details,
+                                }
+                            )
+                        else:
+                            bpm, peak_count = self._decode_mask(mask)
+                        if not np.isfinite(bpm):
+                            continue
+                        first = int(start / sampling_rate * TASK1_CONFIG["fhr_sr"])
+                        last = min(
+                            first
+                            + int(TASK1_CONFIG["segment_duration"] * TASK1_CONFIG["fhr_sr"]),
+                            output_length,
+                        )
+                        total[first:last] += bpm
+                        count[first:last] += 1
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=True)
         raw = np.divide(total, count, out=np.full(output_length, np.nan), where=count > 0)
         fhr, missing_rate = fill_fhr(raw)
-        return {"fhr": fhr, "missing_rate": missing_rate, "coverage": 1.0 - missing_rate}
+        result: dict[str, object] = {
+            "fhr": fhr,
+            "missing_rate": missing_rate,
+            "coverage": 1.0 - missing_rate,
+        }
+        if include_diagnostics:
+            result["raw_fhr"] = raw.astype(np.float32)
+            result["window_diagnostics"] = window_diagnostics
+        return result
 
 
 class Task2Tool:

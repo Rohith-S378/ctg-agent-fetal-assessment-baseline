@@ -98,6 +98,37 @@ python -m ctg_baseline.run task4 --device cuda --llm-model models/qwen --lora-ad
 
 Each command processes its training manifest. To use another manifest, supply `--manifest PATH --input-root DATA_DIRECTORY`. Use `--device cpu` for CPU inference.
 
+### Train the Task1 AutoFHR baseline
+
+The Task1 model outputs a heartbeat-probability mask, while the released `.fetal` labels provide FHR at 4 Hz rather than beat timestamps. The training starter preserves the AutoFHR architecture and uses a phase-invariant loss that matches reference beat periodicity and expected beat count while encouraging sparse, thresholdable peaks; it does not treat synthesized beat phases as ground truth.
+
+Create a Python 3.10 environment, install PyTorch for the available hardware, and install the project dependencies as described above. For a CPU-only machine:
+
+```powershell
+py -3.10 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt accelerate==1.1.1
+.\.venv\Scripts\python.exe -m ctg_baseline.train_task1 --device cpu --init-checkpoint checkpoints/task1_autofhr.pt --output-dir runs/task1
+```
+
+This command fine-tunes the included Task1 checkpoint; omit `--init-checkpoint` to train the same architecture from random initialization. Training samples windows from each record rather than caching all scalograms. By default, each epoch samples one eligible window from up to 128 training records and validates on up to 64 held-out records. Increase `--records-per-epoch` (use `0` for all training records), `--windows-per-record`, and `--epochs` for a longer run. A successful run writes `best.pt`, `last.pt`, and `history.jsonl`; `best.pt` can be loaded by the regular Task1 inference path.
+
+Epoch metrics include decoded-window coverage and conditional MAE/RMSE/bias. Checkpoint selection requires the configured minimum decode coverage (`--minimum-decode-coverage`, default 0.95); an epoch with too few or no decoded windows cannot become `best.pt`, and decoded MAE is never replaced by training loss for checkpoint ranking. If no epoch meets the coverage floor, training raises an error and leaves `history.jsonl` and `last.pt` for diagnosis without writing `best.pt`. Use a fresh output directory for each run.
+
+The local CPU run is intended for a small pilot; full training over the dataset may take substantial time. The validation split is record-level because the released manifest does not contain patient/group identifiers.
+
+To evaluate a Task1 checkpoint on the same deterministic record-level split (seed 42, 10% of manifest records), run:
+
+```powershell
+.\.venv\Scripts\python.exe validate_baseline.py --checkpoint checkpoints\task1_autofhr.pt --device cpu --output-dir runs\task1-validation
+```
+
+For CPU evaluation, use `--preprocessing-workers 4` to parallelize window scalograms when the machine has enough cores.
+
+This evaluates every held-out record end to end and writes `summary.json`, `per_record.csv`, and `validation_records.csv`. The summary reports sample-weighted and record-macro MAE, RMSE, bias, Pearson correlation, R-squared, median absolute error, percentages within 5/10 BPM, and Task1 prediction coverage. This is a regression task, so classification accuracy is not applicable. Use `--max-records 1` for a single-record pipeline check; omit it (the default) for the full split.
+
+To diagnose the effect of overlap aggregation, missing-value filling, and peak timing for records included in the evaluated split, add `--diagnostic-record RECORD_ID`. Repeat the option to diagnose multiple records in one run. The diagnostic files include per-window BPM, peak positions, raw and retained inter-peak intervals, and metrics on raw aggregated predictions versus points supplied by interpolation.
+
 For a single-case example, run the following in PowerShell:
 
 ```powershell

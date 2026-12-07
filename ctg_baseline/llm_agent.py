@@ -202,6 +202,8 @@ class QwenAgent:
         if action == "reconstruct":
             if "task1" not in self.tools:
                 self.tools["task1"] = Task1Tool(self.device)
+            if self.wav_path is None:
+                raise RuntimeError("Cannot reconstruct FHR without a DUS input path")
             self.state["task1"] = self.tools["task1"].run(self.wav_path, batch_size)
         elif action == "check_quality":
             coverage = float(self.state["task1"]["coverage"])
